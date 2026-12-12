@@ -287,13 +287,14 @@ def to_ogg_opus(path, start=0.0, duration=None, bitrate="36k"):
 # --------------------------------------------------------------------------
 # recognition
 # --------------------------------------------------------------------------
-def recognize_ogg(ogg, language="en-US", country="US", max_seconds=20.0,
-                  chunk_size=2048, pace=0.40, debug=False):
-    """Stream Ogg/Opus bytes to Google and return the first match.
+def recognize_ogg_stream(chunks, language="en-US", country="US",
+                         max_seconds=20.0, debug=False):
+    """Stream Ogg/Opus chunks to Google and return the first match.
 
-    Audio is paced roughly in real time (the server is a streaming
-    recognizer).  As soon as a match response arrives the upload is
-    cancelled, so short clips and long clips behave the same way.
+    ``chunks`` is any iterable of Ogg/Opus byte strings.  It is consumed
+    lazily, so live microphone audio can be fed while the user is still
+    listening.  As soon as a match arrives the RPC is cancelled and the
+    caller can stop producing audio.
     """
     header = build_header(language, country)
     channel = grpc.secure_channel(
@@ -317,33 +318,27 @@ def recognize_ogg(ogg, language="en-US", country="US", max_seconds=20.0,
     )
 
     stop = threading.Event()
-    max_chunks = int(max_seconds / pace) + 4
 
     def requests():
         yield header
-        sent = 0
-        for i in range(0, len(ogg), chunk_size):
-            if stop.is_set() or sent >= max_chunks:
+        for chunk in chunks:
+            if stop.is_set():
                 return
-            yield audio_message(ogg[i:i + chunk_size])
-            sent += 1
-            if stop.wait(pace):
-                return
-        yield f_int(F_END_OF_AUDIO, 1)
+            yield audio_message(chunk)
+        if not stop.is_set():
+            yield f_int(F_END_OF_AUDIO, 1)
 
     started = time.monotonic()
-    call = stub(requests(), metadata=metadata, timeout=max_seconds + 20)
-    detected_at = None
+    call = stub(requests(), metadata=metadata, timeout=max_seconds + 25)
     try:
         for raw in call:
             parsed = parse_response(raw)
             if debug:
                 print("[%.2fs] %s" % (time.monotonic() - started, parsed), file=sys.stderr)
             if parsed["type"] == "match":
-                detected_at = time.monotonic() - started
                 stop.set()
                 call.cancel()
-                parsed["elapsed_seconds"] = round(detected_at, 2)
+                parsed["elapsed_seconds"] = round(time.monotonic() - started, 2)
                 return parsed
             if parsed["type"] == "error":
                 stop.set()
@@ -361,6 +356,26 @@ def recognize_ogg(ogg, language="en-US", country="US", max_seconds=20.0,
         stop.set()
         channel.close()
     return {"type": "no_match", "elapsed_seconds": round(time.monotonic() - started, 2)}
+
+
+def recognize_ogg(ogg, language="en-US", country="US", max_seconds=20.0,
+                  chunk_size=2048, pace=0.40, debug=False):
+    """Stream a complete Ogg/Opus buffer to Google at roughly real time."""
+
+    def paced():
+        limit = int(max_seconds / pace) + 4
+        sent = 0
+        for i in range(0, len(ogg), chunk_size):
+            if sent >= limit:
+                return
+            yield ogg[i:i + chunk_size]
+            sent += 1
+            time.sleep(pace)
+
+    return recognize_ogg_stream(
+        paced(), language=language, country=country,
+        max_seconds=max_seconds, debug=debug,
+    )
 
 
 def recognize(path, start=0.0, duration=None, max_seconds=20.0,
