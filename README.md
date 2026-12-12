@@ -81,6 +81,13 @@ Options: `--port 9000`, `--open` (launch the browser), `--host` (default
 `http://127.0.0.1`; it will not work over a plain-HTTP LAN address.  URL
 fetching uses `yt-dlp`; file upload and recording work without it.
 
+The Record panel streams while you listen: an AudioWorklet taps the
+microphone, converts it to 16-bit PCM, and posts ~160 ms chunks.  The server
+encodes them to Ogg/Opus on the fly and forwards them to Google, so a match
+can arrive before you stop and the recording ends automatically.  The bars
+under the button are a live FFT of the input — silence looks flat and music
+moves them.
+
 The page shows the best match with artwork, album, YouTube link, and where in
 the clip/song the match was found.  Humming usually returns several
 candidates, which can be expanded.
