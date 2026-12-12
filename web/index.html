@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sound Search</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='16' fill='%231a73e8'/%3E%3Cpath d='M19 8v10.2a3.2 3.2 0 1 1-1.6-2.8V11l-6 1.3v7.9a3.2 3.2 0 1 1-1.6-2.8V10z' fill='white'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="page">
+    <header class="hero">
+      <p class="kicker">Google app · reversed API</p>
+      <h1>Name that tune.</h1>
+      <p class="lede">Play it, sing it, or hum it. Record a few seconds from the mic, or drop in an audio file.</p>
+    </header>
+
+    <main class="grid">
+      <section class="card record-card" aria-labelledby="record-title">
+        <div class="card-head">
+          <h2 id="record-title">Record</h2>
+          <span class="tag" id="record-tag">Ready</span>
+        </div>
+
+        <button class="record" id="record-button" type="button" aria-label="Start listening">
+          <span class="record-surface">
+            <svg class="icon icon-mic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="9" y="3" width="6" height="11" rx="3"></rect>
+              <path d="M5 11a7 7 0 0 0 14 0"></path>
+              <path d="M12 18v3"></path>
+            </svg>
+            <svg class="icon icon-stop" viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="7.5" y="7.5" width="9" height="9" rx="1.6" fill="currentColor"></rect>
+            </svg>
+          </span>
+        </button>
+
+        <p class="hint" id="record-hint">Tap to start. Tap again to stop.</p>
+
+        <div class="record-foot">
+          <label class="inline-field" for="record-seconds">
+            <span>Listen up to</span>
+            <select id="record-seconds">
+              <option value="10">10 s</option>
+              <option value="20" selected>20 s</option>
+              <option value="30">30 s</option>
+            </select>
+          </label>
+          <span class="timer" id="record-timer" hidden>0.0 s</span>
+        </div>
+
+        <div class="levels" id="levels" aria-hidden="true">
+          <i style="--i:0"></i><i style="--i:1"></i><i style="--i:2"></i><i style="--i:3"></i>
+          <i style="--i:4"></i><i style="--i:5"></i><i style="--i:6"></i><i style="--i:7"></i>
+          <i style="--i:8"></i><i style="--i:9"></i><i style="--i:10"></i><i style="--i:11"></i>
+          <i style="--i:12"></i><i style="--i:13"></i><i style="--i:14"></i><i style="--i:15"></i>
+          <i style="--i:16"></i><i style="--i:17"></i><i style="--i:18"></i><i style="--i:19"></i>
+          <i style="--i:20"></i><i style="--i:21"></i><i style="--i:22"></i><i style="--i:23"></i>
+        </div>
+      </section>
+
+      <section class="card upload-card" aria-labelledby="upload-title">
+        <div class="card-head">
+          <h2 id="upload-title">Upload</h2>
+          <span class="tag">mp3 · m4a · wav · ogg</span>
+        </div>
+
+        <label class="drop" id="drop-zone">
+          <input type="file" id="file-input" accept="audio/*">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 16V4"></path>
+            <path d="m7 9 5-5 5 5"></path>
+            <path d="M5 15v3a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-3"></path>
+          </svg>
+          <span class="drop-title" id="drop-title">Choose an audio file</span>
+          <span class="drop-sub" id="drop-sub">or drag it here</span>
+        </label>
+
+        <div class="fields">
+          <label class="field" for="start-at">
+            <span>Skip intro</span>
+            <span class="input-wrap"><input id="start-at" type="number" min="0" step="1" value="0"><em>s</em></span>
+          </label>
+          <label class="field" for="use-seconds">
+            <span>Use only</span>
+            <span class="input-wrap"><input id="use-seconds" type="number" min="1" step="1" placeholder="all"><em>s</em></span>
+          </label>
+        </div>
+
+        <button class="primary" id="file-button" type="button" disabled>Search file</button>
+
+        <div class="url-row">
+          <span class="or">or</span>
+          <input type="url" id="url-input" placeholder="Paste a YouTube or audio link" autocomplete="off">
+          <button class="ghost" id="url-button" type="button">Fetch</button>
+        </div>
+      </section>
+    </main>
+
+    <details class="settings">
+      <summary>Settings</summary>
+      <div class="settings-grid">
+        <label class="field" for="language">
+          <span>Language</span>
+          <span class="input-wrap"><input id="language" value="en-US" autocomplete="off"></span>
+        </label>
+        <label class="field" for="country">
+          <span>Country</span>
+          <span class="input-wrap"><input id="country" value="US" autocomplete="off"></span>
+        </label>
+      </div>
+      <p class="settings-note">Locale hints sent with the request. Recognition works without an account.</p>
+    </details>
+
+    <section class="status" id="status" hidden aria-live="polite">
+      <span class="spinner" id="spinner" hidden></span>
+      <div>
+        <p class="status-title" id="status-title"></p>
+        <p class="status-detail" id="status-detail"></p>
+      </div>
+    </section>
+
+    <section class="results" id="results" aria-live="polite"></section>
+
+    <footer class="foot">
+      <p>Streams Ogg/Opus to Google’s S3 endpoint. Reverse-engineered, not affiliated with Google.</p>
+    </footer>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>
