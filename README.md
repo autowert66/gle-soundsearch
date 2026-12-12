@@ -26,17 +26,34 @@ command-line client and a local web page for testing.
 
 ## Requirements
 
-- Python 3.9 or newer.
-- `ffmpeg` on `PATH`.
-- `yt-dlp` on `PATH` for YouTube and other URL input. File input and
-  microphone recording work without it.
+- Either Docker, or Python 3.9 or newer with `ffmpeg` on `PATH`.
+- `yt-dlp` on `PATH` for YouTube and other URL input when running from source.
+  The Docker image includes it.
 
-The file search and web UI were tested on macOS 27.2.1 with Python 3.15.3
-and ffmpeg 9.1.
+The client was tested on macOS 27.2.1 with Docker 29.8.2, Python 3.15.3, and
+ffmpeg 9.1.
 
-## Install
+## Run with Docker
 
-From a checkout of this repository:
+```sh
+docker compose up --build
+```
+
+Open `http://127.0.0.1:8790`. Stop it with Ctrl+C, or run
+`docker compose down` from another shell.
+
+To identify a file with the command-line client, mount the directory that holds
+it. `$PWD` below is the current directory:
+
+```sh
+docker compose run --rm -v "$PWD:/audio:ro" sound-search \
+  python soundsearch.py /audio/song.mp3 --start 5
+```
+
+The image runs the web UI on port 8790 by default. If you change the port inside
+the container, update the mapping in `compose.yaml` to match.
+
+## Run from source
 
 ```sh
 python3 -m venv .venv
@@ -91,6 +108,8 @@ before the service returns a result.
 | `--debug` | Print raw responses to stderr. |
 
 ## Web UI
+
+With Docker, `docker compose up --build` already serves the page. From source:
 
 ```sh
 .venv/bin/python web.py
@@ -147,6 +166,8 @@ match contains `songs`, each with `artist`, `title`, `album`, `artwork_url`,
 
 ## Cleanup
 
-Stop the web server with Ctrl+C. Uploads and URL downloads go to temporary
-files that are removed after each request. The project writes no config or
-database. To remove the Python dependencies, delete the `.venv` directory.
+Stop the web server with Ctrl+C. With Docker, also run `docker compose down`;
+`docker image rm google-sound-search` removes the image. Uploads and URL
+downloads go to temporary files that are removed after each request. The
+project writes no config or database. To remove the Python dependencies from a
+source checkout, delete the `.venv` directory.

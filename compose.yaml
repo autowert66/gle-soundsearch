@@ -1,0 +1,7 @@
+services:
+  sound-search:
+    build: .
+    image: google-sound-search
+    init: true
+    ports:
+      - "8790:8790"
