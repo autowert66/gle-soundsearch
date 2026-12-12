@@ -1,11 +1,28 @@
-# Google sound search: unofficial client
+# Google sound search, reverse-engineered
 
-A Python client and local web page for the Google app's Play / Sing / Hum song
-recognition. Give it an audio file, a microphone recording, or a YouTube link,
-and it returns the artist, title, album, artwork, and YouTube URL. It talks to
-the same backend as the Google app and does not need a Google account.
+The Google app recognizes a song from a few seconds of audio: play it, sing it,
+or hum it. The feature talks to an undocumented gRPC service. This repository
+documents that service and contains a working Python implementation of it: a
+command-line client and a local web page for testing.
 
 ![Sound Search web page with a Record card and an Upload card](docs/screenshot.png)
+
+## How it was reversed
+
+- The app's APKs were pulled with `adb` and decompiled. The feature
+  lives in `classes8.dex` (`dxfd`); it captures microphone audio, encodes it as
+  Ogg/Opus, and streams it to Google over gRPC.
+- TLS key logging produced nothing: Cronet bundles its own BoringSSL with hidden
+  symbols, and the stream negotiated QUIC. A Frida hook on Cronet's Java API
+  captured the plaintext gRPC frames instead. The script is
+  [tools/capture_cronet.js](tools/capture_cronet.js).
+- Replaying the captured header and audio worked. Removing fields one at a time
+  cut the session header from the app's full envelope to 79 bytes.
+- The service requires the app's public API key, its package name, and its
+  signing certificate hash. It does not require an account.
+- The wire format is in [PROTOCOL.md](PROTOCOL.md). The method, the dead ends,
+  and the evidence are in
+  [docs/reverse-engineering.md](docs/reverse-engineering.md).
 
 ## Requirements
 
@@ -39,7 +56,7 @@ For URL input, install `yt-dlp` the same way:
 brew install yt-dlp
 ```
 
-## Search a file
+## Identify a file
 
 ```sh
 .venv/bin/python soundsearch.py path/to/audio.mp3 --start 5
@@ -117,16 +134,6 @@ if result["type"] == "match":
 `recognize()` returns a dict. `type` is `match`, `no_match`, or `error`. A
 match contains `songs`, each with `artist`, `title`, `album`, `artwork_url`,
 `youtube_url`, and match offsets in milliseconds.
-
-## How it works
-
-The client sends mono 16 kHz audio as Ogg/Opus, a compressed audio format, to
-Google's S3 speech service (the app's internal speech streaming backend) at
-`speechs3proto2-pa.googleapis.com`. The connection is a gRPC stream, a remote
-procedure call protocol. The client builds the same request envelope as the
-Google app and reads the match from the protobuf response (Google's binary
-message format). [PROTOCOL.md](PROTOCOL.md) documents the endpoint, headers,
-field numbers, and response schema.
 
 ## Notes
 
