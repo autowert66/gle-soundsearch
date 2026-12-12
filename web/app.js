@@ -37,7 +37,27 @@
     );
 
   const state = { file: null };
-  const rec = { recorder: null, stream: null, chunks: [], tick: null, started: 0, starting: false };
+  const rec = {
+    liveId: null,
+    active: false,
+    waiting: false,
+    starting: false,
+    ctx: null,
+    stream: null,
+    source: null,
+    analyser: null,
+    tap: null,
+    zero: null,
+    raf: null,
+    poll: null,
+    tick: null,
+    startedAt: 0,
+    sampleRate: 48000,
+    pcmParts: [],
+    pcmSamples: 0,
+    queue: [],
+    sending: false,
+  };
   let busy = false;
 
   // ---- formatting ------------------------------------------------------
@@ -76,17 +96,17 @@
   }
 
   function refreshControls() {
-    const recording = rec.recorder !== null && rec.recorder.state === "recording";
-    els.recordButton.disabled = busy;
-    els.fileButton.disabled = busy || recording || !state.file;
-    els.urlButton.disabled = busy || recording;
-    els.fileInput.disabled = busy || recording;
-    els.urlInput.disabled = busy || recording;
-    els.startAt.disabled = busy || recording;
-    els.useSeconds.disabled = busy || recording;
-    els.recordSeconds.disabled = busy || recording;
-    els.language.disabled = busy || recording;
-    els.country.disabled = busy || recording;
+    const lock = busy || rec.starting || rec.active || rec.waiting;
+    els.recordButton.disabled = busy || rec.starting || rec.waiting;
+    els.fileButton.disabled = lock || !state.file;
+    els.urlButton.disabled = lock;
+    els.fileInput.disabled = lock;
+    els.urlInput.disabled = lock;
+    els.startAt.disabled = lock;
+    els.useSeconds.disabled = lock;
+    els.recordSeconds.disabled = lock;
+    els.language.disabled = lock;
+    els.country.disabled = lock;
   }
 
   function setBusy(value) {
@@ -94,19 +114,59 @@
     refreshControls();
   }
 
-  // ---- recording -------------------------------------------------------
-  function pickMime() {
-    const candidates = [
-      "audio/webm;codecs=opus",
-      "audio/webm",
-      "audio/mp4",
-      "audio/ogg;codecs=opus",
-    ];
-    if (typeof MediaRecorder === "undefined") return null;
-    for (const type of candidates) {
-      if (MediaRecorder.isTypeSupported(type)) return type;
+  // ---- live recording --------------------------------------------------
+  function stopCapture() {
+    if (rec.tick) {
+      clearInterval(rec.tick);
+      rec.tick = null;
     }
-    return "";
+    stopMeter(true);
+    if (rec.tap) {
+      rec.tap.stop();
+      rec.tap = null;
+    }
+    if (rec.source) {
+      try { rec.source.disconnect(); } catch (err) {}
+      rec.source = null;
+    }
+    if (rec.analyser) {
+      try { rec.analyser.disconnect(); } catch (err) {}
+      rec.analyser = null;
+    }
+    if (rec.zero) {
+      try { rec.zero.disconnect(); } catch (err) {}
+      rec.zero = null;
+    }
+    if (rec.stream) {
+      rec.stream.getTracks().forEach((track) => track.stop());
+      rec.stream = null;
+    }
+    if (rec.ctx) {
+      const ctx = rec.ctx;
+      rec.ctx = null;
+      ctx.close().catch(() => {});
+    }
+    rec.active = false;
+    setRecordingUI(false);
+  }
+
+  function resetLive() {
+    if (rec.poll) {
+      clearTimeout(rec.poll);
+      rec.poll = null;
+    }
+    if (rec.tick) {
+      clearInterval(rec.tick);
+      rec.tick = null;
+    }
+    rec.liveId = null;
+    rec.waiting = false;
+    rec.starting = false;
+    rec.queue = [];
+    rec.sending = false;
+    rec.pcmParts = [];
+    rec.pcmSamples = 0;
+    refreshControls();
   }
 
   function setRecordingUI(on) {
@@ -123,35 +183,73 @@
     refreshControls();
   }
 
-  function cleanupRecording() {
-    if (rec.tick !== null) {
-      clearInterval(rec.tick);
-      rec.tick = null;
+  function onLiveSamples(channel) {
+    if (!rec.active || !rec.liveId) return;
+    const pcm = new Int16Array(channel.length);
+    for (let i = 0; i < channel.length; i++) {
+      const value = Math.max(-1, Math.min(1, channel[i]));
+      pcm[i] = value < 0 ? value * 0x8000 : value * 0x7fff;
     }
-    if (rec.stream) {
-      rec.stream.getTracks().forEach((track) => track.stop());
-      rec.stream = null;
-    }
-    rec.recorder = null;
-    rec.chunks = [];
-    rec.starting = false;
-    setRecordingUI(false);
+    rec.pcmParts.push(pcm);
+    rec.pcmSamples += pcm.length;
+    if (rec.pcmSamples >= Math.round(rec.sampleRate * 0.16)) flushLivePcm();
   }
 
-  function stopRecording() {
-    if (rec.recorder && rec.recorder.state === "recording") {
-      rec.recorder.stop();
+  function flushLivePcm() {
+    if (!rec.pcmSamples) return;
+    const out = new Int16Array(rec.pcmSamples);
+    let offset = 0;
+    for (const part of rec.pcmParts) {
+      out.set(part, offset);
+      offset += part.length;
     }
+    rec.pcmParts = [];
+    rec.pcmSamples = 0;
+    rec.queue.push(out.buffer);
+    pumpLiveSend();
   }
 
-  async function toggleRecording() {
-    if (busy || rec.starting) return;
-    if (rec.recorder && rec.recorder.state === "recording") {
-      stopRecording();
-      return;
-    }
+  function pumpLiveSend() {
+    if (rec.sending || !rec.queue.length || !rec.liveId) return;
+    rec.sending = true;
+    const body = rec.queue.shift();
+    fetch("/api/live/chunk?id=" + encodeURIComponent(rec.liveId), {
+      method: "POST",
+      body,
+    })
+      .then((response) => {
+        if (!response.ok) throw new Error("audio chunk failed (" + response.status + ")");
+      })
+      .catch((err) => {
+        if (rec.active) failLive(err);
+      })
+      .finally(() => {
+        rec.sending = false;
+        pumpLiveSend();
+      });
+  }
+
+  function waitForSendQueue(timeoutMs) {
+    return new Promise((resolve) => {
+      const deadline = performance.now() + timeoutMs;
+      (function check() {
+        if ((!rec.queue.length && !rec.sending) || performance.now() > deadline) {
+          resolve();
+          return;
+        }
+        setTimeout(check, 60);
+      })();
+    });
+  }
+
+  async function startLive() {
+    if (busy || rec.starting || rec.active || rec.waiting) return;
     rec.starting = true;
+    refreshControls();
+
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      rec.starting = false;
+      refreshControls();
       showStatus(
         "error",
         "Microphone unavailable",
@@ -160,7 +258,10 @@
       return;
     }
 
-    let stream;
+    let stream = null;
+    let ctx = null;
+    let sessionId = null;
+    let tap = null;
     try {
       stream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -170,57 +271,271 @@
           channelCount: 1,
         },
       });
-    } catch (err) {
-      rec.starting = false;
-      showStatus("error", "Microphone unavailable", err.message || "Permission was denied.");
-      return;
-    }
+      ctx = new (window.AudioContext || window.webkitAudioContext)();
+      if (ctx.state === "suspended") await ctx.resume();
 
-    const mime = pickMime();
-    let recorder;
-    try {
-      recorder = mime
-        ? new MediaRecorder(stream, { mimeType: mime, audioBitsPerSecond: 128000 })
-        : new MediaRecorder(stream);
-    } catch (err) {
-      rec.starting = false;
-      stream.getTracks().forEach((track) => track.stop());
-      showStatus("error", "Recorder unavailable", err.message || String(err));
-      return;
-    }
+      const params = new URLSearchParams();
+      params.set("rate", String(Math.round(ctx.sampleRate)));
+      params.set("max_listen", String(Number(els.recordSeconds.value) || 20));
+      localeParams(params);
+      const response = await fetch("/api/live/start?" + params.toString(), { method: "POST" });
+      const session = await readJson(response);
+      sessionId = session.id;
 
-    rec.starting = false;
-    rec.stream = stream;
-    rec.recorder = recorder;
-    rec.chunks = [];
-    rec.started = performance.now();
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      analyser.smoothingTimeConstant = 0.72;
+      const zero = ctx.createGain();
+      zero.gain.value = 0;
+      source.connect(analyser);
+      analyser.connect(zero);
+      zero.connect(ctx.destination);
 
-    recorder.addEventListener("dataavailable", (event) => {
-      if (event.data && event.data.size) rec.chunks.push(event.data);
-    });
-
-    recorder.addEventListener("stop", () => {
-      const type = recorder.mimeType || mime || "audio/webm";
-      const blob = new Blob(rec.chunks, { type });
-      const ext = /mp4/.test(type) ? "m4a" : /ogg/.test(type) ? "ogg" : "webm";
-      const maxListen = Number(els.recordSeconds.value) || 20;
-      cleanupRecording();
-      if (blob.size < 1200) {
-        showStatus("empty", "Nothing recorded", "That was too short. Try holding it for a few seconds.");
-        return;
+      try {
+        tap = await createWorkletTap(ctx, onLiveSamples);
+      } catch (err) {
+        tap = createScriptTap(ctx, onLiveSamples);
       }
-      searchBlob(blob, { name: "recording." + ext, max_listen: maxListen });
-    });
+      source.connect(tap.node);
+      tap.node.connect(zero);
 
-    recorder.start(250);
-    setRecordingUI(true);
-    rec.tick = setInterval(() => {
-      const elapsed = (performance.now() - rec.started) / 1000;
-      els.recordTimer.textContent = fmt(elapsed);
-      if (elapsed >= (Number(els.recordSeconds.value) || 20)) stopRecording();
-    }, 100);
+      Object.assign(rec, {
+        liveId: session.id,
+        ctx,
+        stream,
+        source,
+        analyser,
+        tap,
+        zero,
+        sampleRate: Math.round(ctx.sampleRate),
+        pcmParts: [],
+        pcmSamples: 0,
+        queue: [],
+        sending: false,
+        startedAt: performance.now(),
+        starting: false,
+        active: true,
+        waiting: false,
+      });
+
+      clearResults();
+      hideStatus();
+      setRecordingUI(true);
+      startMeter();
+      startLivePolling();
+      rec.tick = setInterval(() => {
+        const elapsed = (performance.now() - rec.startedAt) / 1000;
+        els.recordTimer.textContent = fmt(elapsed);
+        if (elapsed >= (Number(els.recordSeconds.value) || 20)) stopLive("timeout");
+      }, 100);
+      refreshControls();
+    } catch (err) {
+      if (tap) tap.stop();
+      if (stream) stream.getTracks().forEach((track) => track.stop());
+      if (ctx) ctx.close().catch(() => {});
+      if (sessionId) {
+        fetch("/api/live/stop?id=" + encodeURIComponent(sessionId), { method: "POST" }).catch(() => {});
+      }
+      rec.starting = false;
+      refreshControls();
+      showStatus("error", "Could not start listening", err.message || String(err));
+    }
   }
 
+  function stopLive(reason) {
+    if (!rec.active) return;
+    rec.waiting = true;
+    stopCapture();
+    flushLivePcm();
+    refreshControls();
+    if (reason !== "match") {
+      showStatus("working", "Finishing…", "Sending the last of the audio to Google.");
+    }
+    finalizeLive();
+  }
+
+  async function finalizeLive() {
+    const id = rec.liveId;
+    if (!id) return;
+    await waitForSendQueue(2500);
+    try {
+      await fetch("/api/live/stop?id=" + encodeURIComponent(id), { method: "POST" });
+    } catch (err) {}
+  }
+
+  function startLivePolling() {
+    if (rec.poll) return;
+    const tick = async () => {
+      rec.poll = null;
+      const id = rec.liveId;
+      if (!id) return;
+      try {
+        const response = await fetch("/api/live/status?id=" + encodeURIComponent(id), {
+          cache: "no-store",
+        });
+        if (response.status === 404) {
+          failLive(new Error("live session expired"));
+          return;
+        }
+        if (response.ok) {
+          const data = await response.json();
+          if (data.state === "done" && data.result) {
+            finishLive(data.result);
+            return;
+          }
+          if (data.state === "error") {
+            failLive(new Error(data.message || "search failed"));
+            return;
+          }
+          if (data.state === "processing" && rec.waiting) {
+            els.statusDetail.textContent =
+              "Finishing the search · " + fmt(data.elapsed_seconds || 0);
+          }
+        }
+      } catch (err) {
+        // transient; poll again
+      }
+      if (rec.liveId) rec.poll = setTimeout(tick, 400);
+    };
+    rec.poll = setTimeout(tick, 350);
+  }
+
+  function finishLive(result) {
+    const id = rec.liveId;
+    if (id) {
+      fetch("/api/live/stop?id=" + encodeURIComponent(id), { method: "POST" }).catch(() => {});
+    }
+    stopCapture();
+    resetLive();
+    hideStatus();
+    handleResult(result);
+    setBusy(false);
+  }
+
+  function failLive(err) {
+    const id = rec.liveId;
+    if (id) {
+      fetch("/api/live/stop?id=" + encodeURIComponent(id), { method: "POST" }).catch(() => {});
+    }
+    stopCapture();
+    resetLive();
+    showStatus("error", "Search failed", err.message || String(err));
+    setBusy(false);
+  }
+
+  function onRecordClick() {
+    if (rec.active) stopLive("user");
+    else startLive();
+  }
+
+  // ---- real microphone meter ------------------------------------------
+  function startMeter() {
+    if (!rec.analyser) return;
+    if (rec.raf) {
+      cancelAnimationFrame(rec.raf);
+      rec.raf = null;
+    }
+    const bars = Array.from(els.levels.children);
+    const data = new Uint8Array(rec.analyser.frequencyBinCount);
+    const levels = new Float32Array(bars.length);
+
+    function frame() {
+      if (!rec.analyser) {
+        rec.raf = null;
+        return;
+      }
+      rec.analyser.getByteFrequencyData(data);
+      for (let i = 0; i < bars.length; i++) {
+        const start = Math.floor(Math.pow(i / bars.length, 1.8) * data.length * 0.85);
+        const end = Math.max(
+          start + 1,
+          Math.floor(Math.pow((i + 1) / bars.length, 1.8) * data.length * 0.85)
+        );
+        let peak = 0;
+        for (let j = start; j < end && j < data.length; j++) {
+          if (data[j] > peak) peak = data[j];
+        }
+        const target = Math.pow(peak / 255, 0.9);
+        levels[i] = levels[i] * 0.55 + target * 0.45;
+        bars[i].style.transform = "scaleY(" + (0.14 + levels[i] * 0.86).toFixed(3) + ")";
+      }
+      rec.raf = requestAnimationFrame(frame);
+    }
+
+    rec.raf = requestAnimationFrame(frame);
+  }
+
+  function stopMeter(reset) {
+    if (rec.raf) {
+      cancelAnimationFrame(rec.raf);
+      rec.raf = null;
+    }
+    if (reset !== false) {
+      Array.from(els.levels.children).forEach((bar) => {
+        bar.style.transform = "scaleY(0.2)";
+      });
+    }
+  }
+
+  async function createWorkletTap(ctx, onSamples) {
+    if (!ctx.audioWorklet) throw new Error("AudioWorklet unavailable");
+    const code = [
+      "class PCMTap extends AudioWorkletProcessor {",
+      "  constructor() {",
+      "    super();",
+      "    this.size = 2048;",
+      "    this.buffer = new Float32Array(this.size);",
+      "    this.length = 0;",
+      "  }",
+      "  process(inputs) {",
+      "    const channel = inputs[0] && inputs[0][0];",
+      "    if (!channel) return true;",
+      "    for (let i = 0; i < channel.length; i++) {",
+      "      this.buffer[this.length++] = channel[i];",
+      "      if (this.length === this.size) {",
+      "        this.port.postMessage(this.buffer.slice(0));",
+      "        this.length = 0;",
+      "      }",
+      "    }",
+      "    return true;",
+      "  }",
+      "}",
+      "registerProcessor('pcm-tap', PCMTap);",
+    ].join("\n");
+    const url = URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
+    try {
+      await ctx.audioWorklet.addModule(url);
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+    const node = new AudioWorkletNode(ctx, "pcm-tap", {
+      numberOfInputs: 1,
+      numberOfOutputs: 1,
+      channelCount: 1,
+      channelCountMode: "explicit",
+    });
+    node.port.onmessage = (event) => onSamples(event.data);
+    return {
+      node,
+      stop() {
+        node.port.onmessage = null;
+        try { node.disconnect(); } catch (err) {}
+      },
+    };
+  }
+
+  function createScriptTap(ctx, onSamples) {
+    const node = ctx.createScriptProcessor(2048, 1, 1);
+    node.onaudioprocess = (event) => onSamples(event.inputBuffer.getChannelData(0));
+    return {
+      node,
+      stop() {
+        node.onaudioprocess = null;
+        try { node.disconnect(); } catch (err) {}
+      },
+    };
+  }
   // ---- requests --------------------------------------------------------
   async function readJson(response) {
     const text = await response.text();
@@ -450,7 +765,7 @@
   }
 
   // ---- wiring ----------------------------------------------------------
-  els.recordButton.addEventListener("click", toggleRecording);
+  els.recordButton.addEventListener("click", onRecordClick);
   els.fileButton.addEventListener("click", () => {
     if (!state.file) return;
     const start = Math.max(0, Number(els.startAt.value) || 0);
@@ -489,9 +804,15 @@
   });
 
   window.addEventListener("pagehide", () => {
-    if (rec.recorder && rec.recorder.state === "recording") stopRecording();
-    cleanupRecording();
+    if (rec.liveId) {
+      try {
+        navigator.sendBeacon("/api/live/stop?id=" + encodeURIComponent(rec.liveId));
+      } catch (err) {}
+    }
+    stopCapture();
+    resetLive();
   });
 
+  stopMeter(true);
   refreshControls();
 })();
