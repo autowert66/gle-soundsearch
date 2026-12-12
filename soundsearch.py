@@ -3,7 +3,8 @@
 Google sound search ("Play / Sing / Hum") client.
 
 Reverse engineered from the Google app (com.google.android.googlequicksearchbox
-17.82.15.sa.arm64) S3 gRPC stream.  See PROTOCOL.md for the details.
+17.82.15.sa.arm64) S3 gRPC stream.  PROTOCOL.md documents the wire format;
+docs/reverse-engineering.md describes how it was recovered.
 
 Usage:
     python soundsearch.py song.mp3
@@ -36,12 +37,6 @@ API_KEY = "AIzaSyDbHU30I-v5OpOJm1-uff09-NJbd6I8InU"
 ANDROID_PACKAGE = "com.google.android.googlequicksearchbox"
 ANDROID_CERT = "58E1C4133F7441EC3D2C270270A14802DA47BA0E"
 CLIENT_CONTEXT = base64.b64decode("CgcSBWjR7PMq")
-USER_AGENT = (
-    "GSA/17.82.15.sa.arm64 GoogleApp/17.82.15.sa.arm64 "
-    "com.google.android.googlequicksearchbox/301847841 "
-    "(Linux; U; Android 17) "
-    "grpc-java-cronet/1.87.0-SNAPSHOT"
-)
 
 # Field numbers of the S3 request envelope (see PROTOCOL.md).
 F_REQUEST_TYPE = 1
@@ -308,7 +303,6 @@ def recognize_ogg_stream(chunks, language="en-US", country="US",
         ENDPOINT,
         grpc.ssl_channel_credentials(),
         options=[
-            ("grpc.primary_user_agent", USER_AGENT),
             ("grpc.max_receive_message_length", 64 << 20),
         ],
     )
