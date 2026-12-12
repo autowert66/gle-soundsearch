@@ -1,115 +1,145 @@
-# Google sound search — unofficial client
+# Google sound search: unofficial client
 
-A small Python client for the Google app's **“Play / Sing / Hum”** song
-recognition.  It streams a short audio clip to the same backend the Google
-app uses and prints the matched track.  No Google account is required.
+A Python client and local web page for the Google app's Play / Sing / Hum song
+recognition. Give it an audio file, a microphone recording, or a YouTube link,
+and it returns the artist, title, album, artwork, and YouTube URL. It talks to
+the same backend as the Google app and does not need a Google account.
 
-```
-$ .venv/bin/python soundsearch.py song.mp3 --start 55
-Michael Jackson - Billie Jean
-Album:   Thriller
-YouTube: https://youtu.be/7CTJcHjkq0E
-Artwork: https://encrypted-tbn1.gstatic.com/images?q=tbn:...
-Matched in 2.3s
-```
+![Sound Search web page with a Record card and an Upload card](docs/screenshot.png)
 
-It also works on humming, whistling and singing:
+## Requirements
 
-```
-$ .venv/bin/python soundsearch.py hum.wav
-Quin Chang - Happy Birthday (House Remix 2024)
-YouTube: https://youtu.be/ULj2pf7Hht0
-(12 more candidates; use --all)
-Matched in 12.1s
-```
+- Python 3.9 or newer.
+- `ffmpeg` on `PATH`.
+- `yt-dlp` on `PATH` for YouTube and other URL input. File input and
+  microphone recording work without it.
+
+The file search and web UI were tested on macOS 27.2.1 with Python 3.15.3
+and ffmpeg 9.1.
 
 ## Install
 
-Needs Python 3.9+ and `ffmpeg` on `PATH`.
+From a checkout of this repository:
 
 ```sh
-brew install ffmpeg
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ```
 
-Then run it with `.venv/bin/python soundsearch.py …` (or activate the venv
-first and use plain `python`).
+`ffmpeg` is a separate program, not a Python package. If you do not already
+have it, install it with Homebrew:
 
-## Usage
-
-```
-.venv/bin/python soundsearch.py AUDIO [--start SECONDS] [--seconds SECONDS]
-                     [--max-listen SECONDS] [--language en-US]
-                     [--country US] [--json] [--all] [--debug]
+```sh
+brew install ffmpeg
 ```
 
-* `AUDIO` — any file ffmpeg can read (mp3, m4a, wav, ogg, flac, …).
-* `--start` — skip the intro (recognition needs the actual music).
-* `--seconds` — how much of the file to use (default: until `--max-listen`).
-* `--max-listen` — stop the stream after N seconds (default 20).
-* `--all` — print every candidate, not just the best one.
-* `--json` — machine-readable output (artist, title, album, artwork, YouTube
-  id, match offsets, country availability).
-* `--debug` — print the raw responses as they arrive.
+For URL input, install `yt-dlp` the same way:
 
-The library is importable too:
+```sh
+brew install yt-dlp
+```
+
+## Search a file
+
+```sh
+.venv/bin/python soundsearch.py path/to/audio.mp3 --start 5
+```
+
+`path/to/audio.mp3` can be any format ffmpeg reads: mp3, m4a, wav, ogg, flac.
+`--start 5` skips five seconds of intro. Without `--seconds`, the client sends
+up to 20 seconds of audio, controlled by `--max-listen`.
+
+Example output from a recording of Für Elise:
+
+```
+Rousseau - Für Elise (Beethoven)
+Album:   Für Elise (Beethoven)
+YouTube: https://youtu.be/srf2wgkeFxs
+Artwork: https://encrypted-tbn2.gstatic.com/images?q=tbn:ANd9GcSQH4ib0eVnwEwtmlotxpGRky0Rv1yE99BicIYkwg6HGBK7H2kh
+Matched in 2.3s
+```
+
+The client streams the clip, and Google can answer before all of it is sent.
+The run above matched after 2.3 seconds. A hummed melody may need more audio
+before the service returns a result.
+
+| Flag | What it does |
+| --- | --- |
+| `--start SECONDS` | Skip the first N seconds. Default 0. |
+| `--seconds SECONDS` | Send only N seconds. Default: up to `--max-listen`. |
+| `--max-listen SECONDS` | Stop after N seconds. Default 20. |
+| `--all` | Print every candidate instead of the best one. |
+| `--json` | Print JSON. |
+| `--language` / `--country` | Locale hints. Default `en-US` / `US`. |
+| `--debug` | Print raw responses to stderr. |
+
+## Web UI
+
+```sh
+.venv/bin/python web.py
+```
+
+You should see:
+
+```
+Sound search UI: http://127.0.0.1:8790
+Press Ctrl+C to stop.
+```
+
+Open `http://127.0.0.1:8790` in a browser. Stop the server with Ctrl+C.
+
+The Record card streams microphone audio while you listen. A match can appear
+before you press stop, and recording ends when a match arrives. The Upload
+card takes an audio file. The URL field uses `yt-dlp`.
+
+The microphone needs a secure browser context. `http://127.0.0.1` is treated
+as secure; a plain `http://` address on your LAN is not, so the microphone
+will not start there.
+
+Options: `--port` changes the port (default 8790), `--host` changes the bind
+address (default 127.0.0.1), and `--open` opens the page in your default
+browser.
+
+The results area shows the best match with artwork, album, YouTube link, and
+the offset where the match was found. If the service returns more than one
+candidate, the page lists them.
+
+## Use as a library
 
 ```python
 from soundsearch import recognize
 
 result = recognize("song.mp3", start=55)
-print(result["songs"][0]["title"])
+if result["type"] == "match":
+    print(result["songs"][0]["title"])
 ```
 
-Recognition is streaming: Google answers as soon as it has enough audio, so a
-clear chorus is often matched in ~2 s while a hummed melody may need 10–15 s.
-The client stops uploading as soon as a match arrives.
-
-## Web UI
-
-There is a local web interface for testing — record from the microphone, drop
-an audio file, or paste a YouTube/audio URL.
-
-```sh
-.venv/bin/python web.py
-# Sound search UI: http://127.0.0.1:8790
-```
-
-Options: `--port 9000`, `--open` (launch the browser), `--host` (default
-127.0.0.1).  The microphone needs a secure context, so use
-`http://127.0.0.1`; it will not work over a plain-HTTP LAN address.  URL
-fetching uses `yt-dlp`; file upload and recording work without it.
-
-The Record panel streams while you listen: an AudioWorklet taps the
-microphone, converts it to 16-bit PCM, and posts ~160 ms chunks.  The server
-encodes them to Ogg/Opus on the fly and forwards them to Google, so a match
-can arrive before you stop and the recording ends automatically.  The bars
-under the button are a live FFT of the input — silence looks flat and music
-moves them.
-
-The page shows the best match with artwork, album, YouTube link, and where in
-the clip/song the match was found.  Humming usually returns several
-candidates, which can be expanded.
+`recognize()` returns a dict. `type` is `match`, `no_match`, or `error`. A
+match contains `songs`, each with `artist`, `title`, `album`, `artwork_url`,
+`youtube_url`, and match offsets in milliseconds.
 
 ## How it works
 
-The Google app streams the microphone to Google's **S3** (speech streaming)
-service over gRPC, using `speechs3proto2-pa.googleapis.com` and the method
-`speech.s3.S3StubbyClientConnectorService/S3Bidi`.  Audio is Ogg/Opus, mono,
-16 kHz.  This client sends the same request envelope, then the Ogg pages in
-2 KB chunks, and parses the match out of the response.
-
-The full protocol — endpoint, headers, protobuf field numbers, response
-schema, and how it was captured — is documented in [PROTOCOL.md](PROTOCOL.md).
+The client sends mono 16 kHz audio as Ogg/Opus, a compressed audio format, to
+Google's S3 speech service (the app's internal speech streaming backend) at
+`speechs3proto2-pa.googleapis.com`. The connection is a gRPC stream, a remote
+procedure call protocol. The client builds the same request envelope as the
+Google app and reads the match from the protobuf response (Google's binary
+message format). [PROTOCOL.md](PROTOCOL.md) documents the endpoint, headers,
+field numbers, and response schema.
 
 ## Notes
 
-* The `x-goog-api-key` is the public key that ships inside the Google app;
-  it is not a secret of yours and it is not tied to an account.
-* Requests are sent with an Android 17 user agent because the
-  backend is the one the app talks to; other clients may be rejected.
-* This is an unofficial, undocumented endpoint. Google can change or block it
-  at any time; the capture recipe in `tools/` is there for when that happens.
-* Only use it on audio you are allowed to process. Audio you submit goes to
-  Google.
+- The `x-goog-api-key` in `soundsearch.py` is the public key shipped in the
+  Google app. It is not tied to your account.
+- This is an unofficial endpoint. Google can change or block it.
+  [tools/capture_cronet.js](tools/capture_cronet.js) captures a fresh request
+  from the app when the protocol changes.
+- Audio you submit goes to Google. Use it only on audio you have the rights to
+  process.
+
+## Cleanup
+
+Stop the web server with Ctrl+C. Uploads and URL downloads go to temporary
+files that are removed after each request. The project writes no config or
+database. To remove the Python dependencies, delete the `.venv` directory.
