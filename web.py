@@ -4,12 +4,13 @@
 Run:
     .venv/bin/python web.py
 
-Then open http://127.0.0.1:8765
+Then open http://127.0.0.1:8790
 """
 
 import argparse
 import json
 import os
+import queue
 import re
 import subprocess
 import sys
@@ -17,11 +18,12 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import uuid
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from soundsearch import recognize
+from soundsearch import recognize, recognize_ogg_stream
 
 ROOT = Path(__file__).resolve().parent
 WEB_DIR = ROOT / "web"
@@ -55,6 +57,198 @@ def query_str(query, key, default):
     value = query.get(key, [default])[0]
     return value[:32] if value else default
 
+
+# --------------------------------------------------------------------------
+# live microphone sessions
+# --------------------------------------------------------------------------
+SESSIONS = {}
+SESSIONS_LOCK = threading.Lock()
+MAX_SESSIONS = 4
+
+
+class LiveSession:
+    """One live microphone stream: PCM in, ffmpeg -> Ogg/Opus, S3 out."""
+
+    def __init__(self, rate, language, country, max_seconds):
+        self.id = uuid.uuid4().hex
+        self.rate = int(clamp(rate, 8000, 48000))
+        self.language = language
+        self.country = country
+        self.max_seconds = float(clamp(max_seconds, 3.0, 60.0))
+        self.started = time.monotonic()
+        self.state = "recording"
+        self.result = None
+        self.error = None
+        self.done_at = None
+        self.lock = threading.Lock()
+        self.pcm = queue.Queue(maxsize=600)
+        self.stop_event = threading.Event()
+        self.proc = None
+        self.thread = threading.Thread(
+            target=self._run, name="live-" + self.id[:8], daemon=True
+        )
+        self.thread.start()
+
+    # -- public API ------------------------------------------------------
+    def feed(self, data):
+        with self.lock:
+            if self.state != "recording":
+                return False
+        try:
+            self.pcm.put(data, timeout=1.0)
+            return True
+        except queue.Full:
+            return False
+
+    def finish(self):
+        with self.lock:
+            if self.state == "recording":
+                self.state = "processing"
+        try:
+            self.pcm.put_nowait(None)
+        except queue.Full:
+            pass
+
+    def snapshot(self):
+        with self.lock:
+            return {
+                "state": self.state,
+                "elapsed_seconds": round(time.monotonic() - self.started, 1),
+                "result": self.result,
+                "message": self.error,
+            }
+
+    def close(self):
+        self.stop_event.set()
+        self._kill()
+        try:
+            self.pcm.put_nowait(None)
+        except queue.Full:
+            pass
+
+    # -- internals -------------------------------------------------------
+    def _finish_with(self, state, result=None, error=None):
+        with self.lock:
+            if self.state in ("done", "error"):
+                return
+            self.state = state
+            if result is not None:
+                self.result = result
+            if error:
+                self.error = error
+            self.done_at = time.monotonic()
+
+    def _kill(self):
+        proc = self.proc
+        if proc and proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+    def _run(self):
+        cmd = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "-f", "s16le", "-ar", str(self.rate), "-ac", "1", "-i", "pipe:0",
+            "-ac", "1", "-ar", "16000",
+            "-c:a", "libopus", "-b:a", "36k", "-vbr", "on",
+            "-page_duration", "200000", "-flush_packets", "1",
+            "-f", "ogg", "pipe:1",
+        ]
+        try:
+            proc = subprocess.Popen(
+                cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, bufsize=0,
+            )
+        except OSError as exc:
+            self._finish_with("error", error="could not start ffmpeg: %s" % exc)
+            return
+        self.proc = proc
+
+        stderr_tail = []
+
+        def drain_stderr():
+            try:
+                for line in iter(proc.stderr.readline, b""):
+                    stderr_tail.append(line[-300:])
+                    if len(stderr_tail) > 20:
+                        stderr_tail.pop(0)
+            except (OSError, ValueError):
+                pass
+
+        threading.Thread(target=drain_stderr, daemon=True).start()
+        threading.Thread(target=self._pump, args=(proc,), daemon=True).start()
+
+        def ogg_chunks():
+            fd = proc.stdout.fileno()
+            while not self.stop_event.is_set():
+                try:
+                    data = os.read(fd, 4096)
+                except OSError:
+                    break
+                if not data:
+                    break
+                yield data
+
+        try:
+            result = recognize_ogg_stream(
+                ogg_chunks(), language=self.language, country=self.country,
+                max_seconds=self.max_seconds,
+            )
+            kind = result.get("type")
+            if kind in ("match", "no_match"):
+                self._finish_with("done", result=result)
+            else:
+                self._finish_with(
+                    "error", result=result,
+                    error=result.get("message") or "search failed",
+                )
+        except Exception as exc:
+            self._finish_with("error", error=str(exc))
+        finally:
+            self.stop_event.set()
+            self._kill()
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+
+    def _pump(self, proc):
+        deadline = self.started + self.max_seconds + 5
+        while True:
+            try:
+                item = self.pcm.get(timeout=0.25)
+            except queue.Empty:
+                if self.stop_event.is_set() or time.monotonic() > deadline:
+                    break
+                continue
+            if item is None or self.stop_event.is_set():
+                break
+            try:
+                proc.stdin.write(item)
+                proc.stdin.flush()
+            except (BrokenPipeError, OSError):
+                break
+        try:
+            proc.stdin.close()
+        except (BrokenPipeError, OSError):
+            pass
+
+
+def gc_sessions():
+    now = time.monotonic()
+    with SESSIONS_LOCK:
+        for sid, session in list(SESSIONS.items()):
+            finished = session.done_at is not None and now - session.done_at > 180
+            stuck = session.done_at is None and now - session.started > session.max_seconds + 90
+            if finished or stuck:
+                SESSIONS.pop(sid, None)
+                session.close()
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -94,6 +288,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_static(WEB_DIR / path.lstrip("/"))
         elif path == "/api/health":
             self.send_json(200, {"ok": True})
+        elif path == "/api/live/status":
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            self.handle_live_status(query)
         else:
             self.send_json(404, {"message": "not found"})
 
@@ -104,6 +301,12 @@ class Handler(BaseHTTPRequestHandler):
             self.handle_audio(query)
         elif parsed.path == "/api/recognize-url":
             self.handle_url(query)
+        elif parsed.path == "/api/live/start":
+            self.handle_live_start(query)
+        elif parsed.path == "/api/live/chunk":
+            self.handle_live_chunk(query)
+        elif parsed.path == "/api/live/stop":
+            self.handle_live_stop(query)
         else:
             self.send_json(404, {"message": "not found"})
 
@@ -162,6 +365,59 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.send_json(200, result)
 
+    # -- live sessions ----------------------------------------------------
+    def handle_live_start(self, query):
+        gc_sessions()
+        with SESSIONS_LOCK:
+            if len(SESSIONS) >= MAX_SESSIONS:
+                self.send_json(429, {"message": "too many live sessions"})
+                return
+        session = LiveSession(
+            query_float(query, "rate", 48000.0, 8000.0, 48000.0),
+            query_str(query, "language", "en-US"),
+            query_str(query, "country", "US"),
+            query_float(query, "max_listen", 20.0, 3.0, 60.0),
+        )
+        with SESSIONS_LOCK:
+            SESSIONS[session.id] = session
+        self.send_json(200, {
+            "id": session.id, "rate": session.rate, "state": session.state,
+        })
+
+    def live_session(self, query):
+        session_id = query.get("id", [""])[0]
+        with SESSIONS_LOCK:
+            return SESSIONS.get(session_id)
+
+    def handle_live_chunk(self, query):
+        session = self.live_session(query)
+        if session is None:
+            self.send_json(404, {"message": "unknown live session"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        if length <= 0 or length > 2 * 1024 * 1024:
+            self.send_json(400, {"message": "invalid chunk size"})
+            return
+        data = self.rfile.read(length)
+        self.send_json(200, {"ok": session.feed(data), "state": session.state})
+
+    def handle_live_stop(self, query):
+        session = self.live_session(query)
+        if session is None:
+            self.send_json(404, {"message": "unknown live session"})
+            return
+        session.finish()
+        self.send_json(200, session.snapshot())
+
+    def handle_live_status(self, query):
+        session = self.live_session(query)
+        if session is None:
+            self.send_json(404, {"message": "unknown live session"})
+            return
+        self.send_json(200, session.snapshot())
     def run_recognition(self, path, query):
         start = query_float(query, "start", 0.0, 0.0, 24 * 3600)
         max_listen = query_float(query, "max_listen", 20.0, 3.0, 60.0)
@@ -232,6 +488,9 @@ def main():
         print("\nbye")
     finally:
         server.server_close()
+        with SESSIONS_LOCK:
+            for session in list(SESSIONS.values()):
+                session.close()
 
 
 if __name__ == "__main__":
