@@ -16,6 +16,7 @@ Requires: grpcio, ffmpeg on PATH.
 import argparse
 import base64
 import json
+import shutil
 import struct
 import subprocess
 import sys
@@ -23,6 +24,8 @@ import threading
 import time
 
 import grpc
+
+FFMPEG = shutil.which("ffmpeg") or "ffmpeg"
 
 ENDPOINT = "speechs3proto2-pa.googleapis.com:443"
 METHOD = "/speech.s3.S3StubbyClientConnectorService/S3Bidi"
@@ -266,7 +269,7 @@ def parse_song(raw):
 # --------------------------------------------------------------------------
 def to_ogg_opus(path, start=0.0, duration=None, bitrate="36k"):
     """Decode any audio file to 16 kHz mono Ogg/Opus (same as the app)."""
-    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"]
+    cmd = [FFMPEG, "-hide_banner", "-loglevel", "error", "-y"]
     if start:
         cmd += ["-ss", str(start)]
     if duration:
@@ -278,7 +281,11 @@ def to_ogg_opus(path, start=0.0, duration=None, bitrate="36k"):
         "-c:a", "libopus", "-b:a", bitrate, "-vbr", "on",
         "-f", "ogg", "pipe:1",
     ]
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    # close_fds=False lets subprocess use posix_spawn() on macOS (the
+    # platform lacks POSIX_SPAWN_CLOSEFROM), avoiding fork() deadlocks when
+    # other threads are running.  Python fds are non-inheritable by default.
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          close_fds=False)
     if proc.returncode != 0:
         raise RuntimeError("ffmpeg failed: " + proc.stderr.decode(errors="replace"))
     return proc.stdout

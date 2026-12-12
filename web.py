@@ -12,6 +12,7 @@ import json
 import os
 import queue
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -41,6 +42,12 @@ MIME = {
 SAFE_EXT = {".mp3", ".m4a", ".aac", ".wav", ".ogg", ".oga", ".opus", ".flac",
             ".webm", ".mp4", ".aiff", ".aif", ".wma", ".m4b"}
 
+# Absolute paths matter: subprocess falls back to fork() when the executable
+# has no directory component, and forking a threaded gRPC process can wedge
+# the child.  posix_spawn() is used for absolute paths on macOS.
+FFMPEG = shutil.which("ffmpeg") or "ffmpeg"
+YTDLP = shutil.which("yt-dlp") or "yt-dlp"
+
 
 def clamp(value, lo, hi):
     return max(lo, min(hi, value))
@@ -63,7 +70,8 @@ def query_str(query, key, default):
 # --------------------------------------------------------------------------
 SESSIONS = {}
 SESSIONS_LOCK = threading.Lock()
-MAX_SESSIONS = 4
+MAX_SESSIONS = 4          # concurrent live captures
+RESULT_TTL = 60.0         # keep finished sessions around for polling
 
 
 class LiveSession:
@@ -148,7 +156,7 @@ class LiveSession:
 
     def _run(self):
         cmd = [
-            "ffmpeg", "-hide_banner", "-loglevel", "error",
+            FFMPEG, "-hide_banner", "-loglevel", "error",
             "-f", "s16le", "-ar", str(self.rate), "-ac", "1", "-i", "pipe:0",
             "-ac", "1", "-ar", "16000",
             "-c:a", "libopus", "-b:a", "36k", "-vbr", "on",
@@ -158,7 +166,7 @@ class LiveSession:
         try:
             proc = subprocess.Popen(
                 cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, bufsize=0,
+                stderr=subprocess.PIPE, bufsize=0, close_fds=False,
             )
         except OSError as exc:
             self._finish_with("error", error="could not start ffmpeg: %s" % exc)
@@ -241,11 +249,12 @@ class LiveSession:
 
 
 def gc_sessions():
+    """Drop finished results after RESULT_TTL and kill abandoned sessions."""
     now = time.monotonic()
     with SESSIONS_LOCK:
         for sid, session in list(SESSIONS.items()):
-            finished = session.done_at is not None and now - session.done_at > 180
-            stuck = session.done_at is None and now - session.started > session.max_seconds + 90
+            finished = session.done_at is not None and now - session.done_at > RESULT_TTL
+            stuck = session.done_at is None and now - session.started > session.max_seconds + 60
             if finished or stuck:
                 SESSIONS.pop(sid, None)
                 session.close()
@@ -369,16 +378,26 @@ class Handler(BaseHTTPRequestHandler):
     def handle_live_start(self, query):
         gc_sessions()
         with SESSIONS_LOCK:
-            if len(SESSIONS) >= MAX_SESSIONS:
-                self.send_json(429, {"message": "too many live sessions"})
+            # Only in-flight captures count towards the limit; finished
+            # sessions are just a short-lived result cache.
+            active = sum(1 for s in SESSIONS.values() if s.done_at is None)
+            if active >= MAX_SESSIONS:
+                self.send_json(429, {"message": "too many live searches are running"})
                 return
-        session = LiveSession(
-            query_float(query, "rate", 48000.0, 8000.0, 48000.0),
-            query_str(query, "language", "en-US"),
-            query_str(query, "country", "US"),
-            query_float(query, "max_listen", 20.0, 3.0, 60.0),
-        )
-        with SESSIONS_LOCK:
+            if len(SESSIONS) >= MAX_SESSIONS * 4:
+                finished = sorted(
+                    (s for s in SESSIONS.values() if s.done_at is not None),
+                    key=lambda s: s.done_at,
+                )
+                for old in finished[:len(SESSIONS) - MAX_SESSIONS * 2]:
+                    SESSIONS.pop(old.id, None)
+                    old.close()
+            session = LiveSession(
+                query_float(query, "rate", 48000.0, 8000.0, 48000.0),
+                query_str(query, "language", "en-US"),
+                query_str(query, "country", "US"),
+                query_float(query, "max_listen", 20.0, 3.0, 60.0),
+            )
             SESSIONS[session.id] = session
         self.send_json(200, {
             "id": session.id, "rate": session.rate, "state": session.state,
@@ -442,9 +461,9 @@ class Handler(BaseHTTPRequestHandler):
 def download_audio(url, tmpdir):
     template = os.path.join(tmpdir, "audio.%(ext)s")
     proc = subprocess.run(
-        ["yt-dlp", "--no-playlist", "--max-filesize", "100M",
+        [YTDLP, "--no-playlist", "--max-filesize", "100M",
          "-f", "bestaudio/best", "-o", template, url],
-        capture_output=True, timeout=120,
+        capture_output=True, timeout=120, close_fds=False,
     )
     if proc.returncode != 0:
         message = proc.stderr.decode(errors="replace").strip().splitlines()
